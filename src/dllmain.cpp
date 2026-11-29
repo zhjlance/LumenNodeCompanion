@@ -204,7 +204,7 @@ struct LumenSourceContext {
     int mode = MODE_SRT_CALLER;
     int srt_port = 10000;
     int http_port = 8080;
-    int latency_ms = 50;
+    int latency_ms = 150;
     std::string selected_dev = "auto";
     std::string phone_ip;
     std::string current_uri;
@@ -555,7 +555,7 @@ struct DiscoveredNodeInfo {
     int srt_port = 10000;
     int rtsp_port = 8554;
     int http_port = 8080;
-    int latency_ms = 50;
+    int latency_ms = 150;
 };
 
 static std::mutex g_devices_mutex;
@@ -662,8 +662,8 @@ static void StartUdpBeaconListener() {
                     info.srt_port = ExtractJsonInt(buf, "srt_port", 10000);
                     info.rtsp_port = ExtractJsonInt(buf, "rtsp_port", 8554);
                     info.http_port = ExtractJsonInt(buf, "http_port", 8080);
-                    info.latency_ms = ExtractJsonInt(buf, "latency_ms", 25);
-                    if (info.latency_ms < 20) info.latency_ms = 25;
+                    info.latency_ms = ExtractJsonInt(buf, "latency_ms", 150);
+                    if (info.latency_ms < 20) info.latency_ms = 150;
                     RegisterDiscoveredNode(info);
                 }
             }
@@ -822,7 +822,7 @@ static void RebuildInternalMediaSource(LumenSourceContext* ctx) {
 
     char url_buf[512] = { 0 };
     // 使用三元运算符替代 std::max，避免与 <windows.h> 的 max(a,b) 宏冲突导致 C2589 编译错误
-    int effective_latency_ms = (ctx->latency_ms > 80) ? ctx->latency_ms : 80;
+    int effective_latency_ms = (ctx->latency_ms > 150) ? ctx->latency_ms : 150;
     int latency_us = effective_latency_ms * 1000;
 
     if (ctx->mode == MODE_RTSP_PULL) {
@@ -832,14 +832,14 @@ static void RebuildInternalMediaSource(LumenSourceContext* ctx) {
     }
     else if (ctx->mode == MODE_SRT_CALLER) {
         if (ctx->phone_ip.empty()) return;
-        // 采用 80ms SRT ARQ 重传窗口 + tlpktdrop=0（禁止主动丢弃迟到分片），彻底消除 Wi-Fi 空口抖动引起的残缺帧马赛克
+        // 采用 150ms SRT ARQ 重传窗口 + tlpktdrop=1（与手机端对齐，避免极端 Wi-Fi 抖动队头阻塞引发超时断流闪黑）+ 5s 读写超时
         snprintf(url_buf, sizeof(url_buf),
-            "srt://%s:%d?mode=caller&latency=%d&rcvlatency=%d&peerlatency=%d&tlpktdrop=0&nakreport=1&maxbw=0&oheadbw=100&rcvbuf=8388608&timeout=1500000",
+            "srt://%s:%d?mode=caller&latency=%d&rcvlatency=%d&peerlatency=%d&tlpktdrop=1&nakreport=1&maxbw=0&oheadbw=100&rcvbuf=8388608&timeout=5000000",
             ctx->phone_ip.c_str(), ctx->srt_port, latency_us, latency_us, latency_us);
     }
     else {
         snprintf(url_buf, sizeof(url_buf),
-            "srt://0.0.0.0:%d?mode=listener&latency=%d&rcvlatency=%d&peerlatency=%d&tlpktdrop=0&nakreport=1&maxbw=0&oheadbw=100&rcvbuf=8388608&timeout=1500000",
+            "srt://0.0.0.0:%d?mode=listener&latency=%d&rcvlatency=%d&peerlatency=%d&tlpktdrop=1&nakreport=1&maxbw=0&oheadbw=100&rcvbuf=8388608&timeout=5000000",
             ctx->srt_port, latency_us, latency_us, latency_us);
     }
 
@@ -936,7 +936,7 @@ static void lumen_source_update(void* data, obs_data_t* settings) {
     ctx->latency_ms = static_cast<int>(p_obs_data_get_int(settings, "latency_ms"));
     if (ctx->srt_port <= 0) ctx->srt_port = 10000;
     if (ctx->http_port <= 0) ctx->http_port = 8080;
-    if (ctx->latency_ms < 15) ctx->latency_ms = 25;
+    if (ctx->latency_ms < 15) ctx->latency_ms = 150;
 
     const char* manual_ip = p_obs_data_get_string(settings, "manual_ip");
     if (manual_ip && strlen(manual_ip) > 0) {
@@ -1114,7 +1114,7 @@ static void lumen_source_get_defaults(obs_data_t* settings) {
     p_obs_data_set_default_int(settings, "stream_mode", MODE_SRT_CALLER);
     p_obs_data_set_default_int(settings, "srt_port", 10000);
     p_obs_data_set_default_int(settings, "http_port", 8080);
-    p_obs_data_set_default_int(settings, "latency_ms", 25);
+    p_obs_data_set_default_int(settings, "latency_ms", 150);
 
     DiscoveredNodeInfo first_node;
     if (GetFirstDiscoveredNode(first_node)) {
