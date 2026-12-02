@@ -145,9 +145,13 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\src\helper_vmix_obs.cpp" />
     <ClCompile Include="..\src\LumenNodeVmix.cpp" />
+    <ClCompile Include="..\src\lumen_lan_discovery.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="..\src\helper_vmix_obs.h" />
+    <ClInclude Include="..\src\lumen_lan_discovery.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
