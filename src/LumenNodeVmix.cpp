@@ -41,6 +41,7 @@ namespace {
 
 #define WM_NODE_DISCOVERED  (WM_USER + 101)
 #define WM_VMIX_STATUS      (WM_USER + 102)
+#define WM_VMIX_REVIEW_UI   (WM_USER + 103)
 #define IDT_WATCH_VMIX      2001
 
     struct HelperListRow {
@@ -57,6 +58,8 @@ namespace {
     int g_active_latency_ms = 150;
     std::atomic<bool> g_auto_watch_vmix{ true };
     std::atomic<bool> g_vmix_busy{ false };
+    std::atomic<bool> g_vmix_review_active{ false };
+    std::atomic<bool> g_vmix_review_cancel{ false };
     HWND g_last_auto_filled_dlg = nullptr;
 
     HWND g_hMainWnd = nullptr;
@@ -140,6 +143,38 @@ namespace {
         if (srt > 0 && srt <= 65535) g_active_srt_port = srt;
         if (http > 0 && http <= 65535) g_active_http_port = http;
         if (lat >= 5 && lat <= 1000) g_active_latency_ms = lat;
+    }
+
+    std::vector<lumen_desktop::DiscoveredNodeInfo> CollectCheckedVmixTargets() {
+        SyncGuiEditsToState();
+        int edited_latency = 150;
+        std::string fallback_ip;
+        int fallback_port = 10000;
+        {
+            std::lock_guard<std::mutex> lk(g_state_mutex);
+            edited_latency = g_active_latency_ms;
+            fallback_ip = g_active_ip;
+            fallback_port = g_active_srt_port;
+        }
+
+        std::vector<lumen_desktop::DiscoveredNodeInfo> targets;
+        for (const auto& r : g_rows) {
+            if (r.checked) {
+                auto node = r.node;
+                if (edited_latency >= 15 && edited_latency <= 1000) {
+                    node.latency_ms = edited_latency;
+                }
+                targets.push_back(node);
+            }
+        }
+        if (targets.empty() && !fallback_ip.empty()) {
+            lumen_desktop::DiscoveredNodeInfo manual{};
+            manual.ip = fallback_ip;
+            manual.srt_port = fallback_port;
+            manual.latency_ms = edited_latency;
+            targets.push_back(manual);
+        }
+        return targets;
     }
 
     void ApplyNodeToEditBoxes(const lumen_desktop::DiscoveredNodeInfo& n) {
@@ -417,9 +452,9 @@ namespace {
 
             g_hGrpActions = Lbl(L"vMix - SRT Caller Auto-Mount & Tally Sync");
             g_hChkAutoFill = Btn(L"Auto-fill when Stream / SRT tab is opened", IDC_CHK_AUTO_FILL);
-            g_hBtnFillOnly = Btn(L"Fill Dialog", IDC_BTN_FILL_ONLY);
+            g_hBtnFillOnly = Btn(L"Review & Fill Checked", IDC_BTN_FILL_ONLY);
             g_hBtnFillAndOk = Btn(L"Add Checked to vMix", IDC_BTN_FILL_AND_OK);
-            g_hNoteFillOnly = Lbl(L"Fills the highlighted phone into vMix \"Stream / SRT\" tab so you can review before OK.");
+            g_hNoteFillOnly = Lbl(L"Fills checked phones one-by-one into vMix \"Stream / SRT\" so you can review each before OK.");
             g_hNoteFillAndOk = Lbl(L"Batch-mounts ALL checked phones above into vMix automatically, one by one.");
 
             g_hGrpObs = Lbl(L"OBS Studio - Native Multi-Cam Source Plugin");
@@ -555,8 +590,18 @@ namespace {
                 FillRect(hdc, &rc, g_brCard);
                 bool pressed = (dis->itemState & ODS_SELECTED) != 0;
                 COLORREF bg = pressed ? RGB(36, 42, 54) : RGB(48, 56, 72), bd = RGB(90, 102, 124);
-                if (dis->CtlID == IDC_BTN_FILL_AND_OK) { bg = pressed ? RGB(29, 78, 216) : RGB(37, 99, 235); bd = RGB(96, 165, 250); }
-                else if (dis->CtlID == IDC_BTN_INSTALL_OBS) { bg = pressed ? RGB(5, 150, 105) : RGB(16, 185, 129); bd = RGB(52, 211, 153); }
+                if (dis->CtlID == IDC_BTN_FILL_ONLY && g_vmix_review_active.load()) {
+                    bg = pressed ? RGB(185, 28, 28) : RGB(220, 38, 38);
+                    bd = RGB(248, 113, 113);
+                }
+                else if (dis->CtlID == IDC_BTN_FILL_AND_OK) {
+                    bg = pressed ? RGB(29, 78, 216) : RGB(37, 99, 235);
+                    bd = RGB(96, 165, 250);
+                }
+                else if (dis->CtlID == IDC_BTN_INSTALL_OBS) {
+                    bg = pressed ? RGB(5, 150, 105) : RGB(16, 185, 129);
+                    bd = RGB(52, 211, 153);
+                }
 
                 HBRUSH br = CreateSolidBrush(bg); HPEN pen = CreatePen(PS_SOLID, 1, bd);
                 HGDIOBJ oB = SelectObject(hdc, br), oP = SelectObject(hdc, pen);
@@ -607,6 +652,13 @@ namespace {
             return 0;
         }
 
+        case WM_VMIX_REVIEW_UI: {
+            bool active = (wParam != 0);
+            SetWindowTextW(g_hBtnFillOnly, active ? L"Stop Review" : L"Review & Fill Checked");
+            InvalidateRect(g_hBtnFillOnly, nullptr, FALSE);
+            return 0;
+        }
+
         case WM_TIMER:
             if (wParam == IDT_WATCH_VMIX && g_auto_watch_vmix.load() && !g_vmix_busy.load()) {
                 std::string ip; int port = 10000, lat = 150;
@@ -639,32 +691,38 @@ namespace {
                 InvalidateRect(g_hChkAutoFill, nullptr, FALSE);
             }
             else if (id == IDC_BTN_FILL_ONLY) {
-                SyncGuiEditsToState();
-                std::string ip; int port = 10000, lat = 150;
-                {
-                    std::lock_guard<std::mutex> lk(g_state_mutex);
-                    ip = g_active_ip; port = g_active_srt_port; lat = g_active_latency_ms;
+                if (g_vmix_review_active.load()) {
+                    g_vmix_review_cancel.store(true);
+                    SetWindowTextW(g_hLblStatus, L"Status: Stopping review fill...");
+                    return 0;
                 }
+                if (g_vmix_busy.exchange(true)) return 0;
+
+                auto targets = CollectCheckedVmixTargets();
                 g_last_auto_filled_dlg = nullptr;
-                std::wstring st;
-                lumen_helper::AutoFillVmixInputSelectForTarget(hwnd, g_dpi, ip, port, lat, true, false, g_last_auto_filled_dlg, st);
-                SetWindowTextW(g_hLblStatus, st.c_str());
+                g_vmix_review_cancel.store(false);
+                g_vmix_review_active.store(true);
+                PostMessageW(hwnd, WM_VMIX_REVIEW_UI, 1, 0);
+
+                UINT dpi_copy = g_dpi;
+                SetWindowTextW(g_hLblStatus, L"Status: Opening vMix Stream / SRT dialog for review...");
+                std::thread([hwnd, dpi_copy, targets]() {
+                    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                    std::wstring st;
+                    lumen_helper::BatchReviewFillNodesInVmix(
+                        hwnd, dpi_copy, targets, g_vmix_review_cancel, g_last_auto_filled_dlg,
+                        [](const std::wstring& progress) { PostVmixStatus(progress); },
+                        st);
+                    PostVmixStatus(st);
+                    CoUninitialize();
+                    g_vmix_review_active.store(false);
+                    g_vmix_busy.store(false);
+                    if (g_hMainWnd && IsWindow(g_hMainWnd)) PostMessageW(g_hMainWnd, WM_VMIX_REVIEW_UI, 0, 0);
+                    }).detach();
             }
             else if (id == IDC_BTN_FILL_AND_OK) {
                 if (g_vmix_busy.exchange(true)) return 0;
-                SyncGuiEditsToState();
-                std::vector<lumen_desktop::DiscoveredNodeInfo> targets;
-                for (const auto& r : g_rows) if (r.checked) targets.push_back(r.node);
-                if (targets.empty()) {
-                    std::lock_guard<std::mutex> lk(g_state_mutex);
-                    if (!g_active_ip.empty()) {
-                        lumen_desktop::DiscoveredNodeInfo manual{};
-                        manual.ip = g_active_ip;
-                        manual.srt_port = g_active_srt_port;
-                        manual.latency_ms = g_active_latency_ms;
-                        targets.push_back(manual);
-                    }
-                }
+                auto targets = CollectCheckedVmixTargets();
                 UINT dpi_copy = g_dpi;
                 SetWindowTextW(g_hLblStatus, L"Status: Mounting checked camera(s) into vMix...");
                 std::thread([hwnd, dpi_copy, targets]() {
@@ -696,6 +754,7 @@ namespace {
 
         case WM_DESTROY:
             KillTimer(hwnd, IDT_WATCH_VMIX);
+            g_vmix_review_cancel.store(true);
             lumen_helper::StopVmixTallyBridge();
             lumen_desktop::StopDiscoveryService();
             if (g_fontNormal) DeleteObject(g_fontNormal);
