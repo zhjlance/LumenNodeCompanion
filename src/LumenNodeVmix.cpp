@@ -44,9 +44,12 @@
 // ============================================================================
 struct DiscoveredNode {
     std::string ip;
+    std::string device_id;
+    std::string device_name;
+    std::string platform;
     int srt_port = 10000;
     int http_port = 8080;
-    int latency_ms = 25;
+    int latency_ms = 150;
 };
 
 static std::mutex g_mutex;
@@ -54,7 +57,7 @@ static std::vector<DiscoveredNode> g_nodes;
 static std::string g_active_ip;
 static int g_active_srt_port = 10000;
 static int g_active_http_port = 8080;
-static int g_active_latency_ms = 25;
+static int g_active_latency_ms = 150;
 static std::atomic<bool> g_running{ true };
 static std::atomic<bool> g_auto_watch_vmix_dialog{ true };
 
@@ -303,20 +306,20 @@ static void LayoutControls(int clientW, int clientH) {
     // 卡片 3: OBS Studio (OBS 专用插件一键安装框，加高说明文字区防止第 3 行被裁切)
     // =========================================================================
     int card3Top = g_rcCardVmix.bottom + ScaleDpi(14);
-    int card3H = ScaleDpi(118);
+    int card3H = ScaleDpi(124);
     g_rcCardObs = { margin, card3Top, margin + cardW, card3Top + card3H };
 
     if (g_hGrpObs) {
         MoveWindow(g_hGrpObs, leftX + ScaleDpi(8), card3Top + ScaleDpi(12), contentW - ScaleDpi(8), ScaleDpi(20), TRUE);
     }
 
-    int obsBodyY = card3Top + ScaleDpi(48);
+    int obsBodyY = card3Top + ScaleDpi(50);
     int obsBtnW = ScaleDpi(190);
     int obsBtnH = ScaleDpi(40);
     MoveWindow(g_hBtnInstallObs, leftX, obsBodyY, obsBtnW, obsBtnH, TRUE);
 
     int obsDescX = leftX + obsBtnW + ScaleDpi(16);
-    MoveWindow(g_hLblObsStatus, obsDescX, card3Top + ScaleDpi(44), rightEdge - obsDescX, ScaleDpi(62), TRUE);
+    MoveWindow(g_hLblObsStatus, obsDescX, card3Top + ScaleDpi(44), rightEdge - obsDescX, ScaleDpi(68), TRUE);
 
     // =========================================================================
     // 底部状态栏框: Status Bar
@@ -333,13 +336,40 @@ static void LayoutControls(int clientW, int clientH) {
 
 static int ExtractJsonInt(const char* json, const char* key, int default_val) {
     if (!json || !key) return default_val;
-    std::string pattern = std::string("\"") + key + "\":";
+    std::string pattern = std::string("\"") + key + "\"";
     const char* pos = strstr(json, pattern.c_str());
     if (!pos) return default_val;
     pos += pattern.size();
     while (*pos == ' ' || *pos == '\t') ++pos;
+    if (*pos != ':') return default_val;
+    ++pos;
+    while (*pos == ' ' || *pos == '\t') ++pos;
     int val = atoi(pos);
     return (val > 0) ? val : default_val;
+}
+
+static std::string ExtractJsonString(const char* json, const char* key) {
+    if (!json || !key) return "";
+    std::string pattern = std::string("\"") + key + "\"";
+    const char* pos = strstr(json, pattern.c_str());
+    if (!pos) return "";
+    pos += pattern.size();
+    while (*pos == ' ' || *pos == '\t') ++pos;
+    if (*pos != ':') return "";
+    ++pos;
+    while (*pos == ' ' || *pos == '\t') ++pos;
+    if (*pos != '"') return "";
+    ++pos;
+
+    std::string out;
+    while (*pos && *pos != '"') {
+        if (*pos == '\\' && *(pos + 1) != '\0') {
+            ++pos;
+        }
+        out.push_back(*pos);
+        ++pos;
+    }
+    return out;
 }
 
 static std::wstring ToWide(const std::string& str) {
@@ -350,6 +380,24 @@ static std::wstring ToWide(const std::string& str) {
         MultiByteToWideChar(CP_UTF8, 0, str.c_str(), -1, &wstr[0], len);
     }
     return wstr;
+}
+
+static std::wstring FormatHelperNodeLabel(const DiscoveredNode& node) {
+    std::string prefix;
+    if (!node.platform.empty() && !node.device_name.empty()) {
+        prefix = "[" + node.platform + "] " + node.device_name;
+    }
+    else if (!node.device_name.empty()) {
+        prefix = node.device_name;
+    }
+    else if (!node.platform.empty()) {
+        prefix = "[" + node.platform + "] Lumen Node";
+    }
+    else {
+        prefix = "Lumen Node";
+    }
+    std::string full = prefix + " (" + node.ip + " : " + std::to_string(node.srt_port) + ")";
+    return ToWide(full);
 }
 
 static std::string GetEditString(HWND hEdit) {
@@ -648,7 +696,7 @@ static bool AutoFillVmixInputSelectWindow(bool force_open_and_switch_tab, bool a
 
     std::string ip;
     int srt_port = 10000;
-    int latency_ms = 25;
+    int latency_ms = 150;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
         ip = g_active_ip;
@@ -879,7 +927,7 @@ static void StartBackgroundThreads() {
         mreq.imr_interface.s_addr = INADDR_ANY;
         setsockopt(udp_sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
 
-        char buf[512];
+        char buf[1024];
         while (g_running.load()) {
             sockaddr_in sender{};
             int sender_len = sizeof(sender);
@@ -892,36 +940,52 @@ static void StartBackgroundThreads() {
 
                     DiscoveredNode node;
                     node.ip = ip_str;
+                    node.device_id = ExtractJsonString(buf, "device_id");
+                    node.device_name = ExtractJsonString(buf, "device_name");
+                    node.platform = ExtractJsonString(buf, "platform");
                     node.srt_port = ExtractJsonInt(buf, "srt_port", 10000);
                     node.http_port = ExtractJsonInt(buf, "http_port", 8080);
-                    node.latency_ms = ExtractJsonInt(buf, "latency_ms", 25);
-                    if (node.latency_ms < 20) node.latency_ms = 25;
+                    node.latency_ms = ExtractJsonInt(buf, "latency_ms", 150);
+                    if (node.latency_ms < 20) node.latency_ms = 150;
 
-                    bool is_new = false;
+                    bool changed = false;
                     {
                         std::lock_guard<std::mutex> lk(g_mutex);
                         bool found = false;
                         for (auto& existing : g_nodes) {
-                            if (existing.ip == node.ip) {
-                                existing = node;
+                            bool same_uuid = (!node.device_id.empty() && !existing.device_id.empty() && existing.device_id == node.device_id);
+                            if (same_uuid || existing.ip == node.ip) {
+                                if (existing.ip != node.ip ||
+                                    existing.device_name != node.device_name ||
+                                    existing.platform != node.platform ||
+                                    existing.srt_port != node.srt_port) {
+                                    changed = true;
+                                }
+                                existing.ip = node.ip;
+                                if (!node.device_id.empty()) existing.device_id = node.device_id;
+                                if (!node.device_name.empty()) existing.device_name = node.device_name;
+                                if (!node.platform.empty()) existing.platform = node.platform;
+                                existing.srt_port = node.srt_port;
+                                existing.http_port = node.http_port;
+                                existing.latency_ms = node.latency_ms;
                                 found = true;
                                 break;
                             }
                         }
                         if (!found) {
-                            g_nodes.insert(g_nodes.begin(), node);
-                            is_new = true;
+                            g_nodes.push_back(node);
+                            changed = true;
                         }
                         if (g_active_ip.empty()) {
                             g_active_ip = node.ip;
                             g_active_srt_port = node.srt_port;
                             g_active_http_port = node.http_port;
                             g_active_latency_ms = node.latency_ms;
-                            is_new = true;
+                            changed = true;
                         }
                     }
 
-                    if (is_new && g_hMainWnd) {
+                    if (changed && g_hMainWnd) {
                         PostMessageW(g_hMainWnd, WM_NODE_DISCOVERED, 0, 0);
                     }
                 }
@@ -988,7 +1052,7 @@ static void StartBackgroundThreads() {
 static void RefreshDeviceComboAndFields() {
     std::vector<DiscoveredNode> nodes_copy;
     std::string active_ip;
-    int srt_port = 10000, http_port = 8080, latency = 25;
+    int srt_port = 10000, http_port = 8080, latency = 150;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
         nodes_copy = g_nodes;
@@ -999,6 +1063,7 @@ static void RefreshDeviceComboAndFields() {
     }
 
     SendMessageW(g_hComboDevices, CB_RESETCONTENT, 0, 0);
+    std::wstring active_label = ToWide(active_ip) + L":" + std::to_wstring(srt_port);
     if (nodes_copy.empty()) {
         SendMessageW(g_hComboDevices, CB_ADDSTRING, 0,
             reinterpret_cast<LPARAM>(L"[Scanning LAN for Lumen Node Cameras...]"));
@@ -1007,11 +1072,12 @@ static void RefreshDeviceComboAndFields() {
     else {
         int sel_idx = 0;
         for (size_t i = 0; i < nodes_copy.size(); ++i) {
-            wchar_t item_text[128];
-            std::wstring wip = ToWide(nodes_copy[i].ip);
-            swprintf(item_text, 128, L"Lumen Node (%s : %d)", wip.c_str(), nodes_copy[i].srt_port);
-            SendMessageW(g_hComboDevices, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item_text));
-            if (nodes_copy[i].ip == active_ip) sel_idx = static_cast<int>(i);
+            std::wstring item_text = FormatHelperNodeLabel(nodes_copy[i]);
+            SendMessageW(g_hComboDevices, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item_text.c_str()));
+            if (nodes_copy[i].ip == active_ip) {
+                sel_idx = static_cast<int>(i);
+                active_label = item_text;
+            }
         }
         SendMessageW(g_hComboDevices, CB_SETCURSEL, sel_idx, 0);
     }
@@ -1022,8 +1088,8 @@ static void RefreshDeviceComboAndFields() {
         SetWindowTextA(g_hEditHttpPort, std::to_string(http_port).c_str());
         SetWindowTextA(g_hEditLatency, std::to_string(latency).c_str());
 
-        std::wstring status = L"Status: Ready — Discovered Lumen Node at " + ToWide(active_ip) +
-            L":" + std::to_wstring(srt_port) + L" (Tally sync active).";
+        std::wstring status = L"Status: Found " + std::to_wstring(nodes_copy.size()) +
+            L" camera(s) — Active: " + active_label;
         SetWindowTextW(g_hLblStatus, status.c_str());
     }
 }
@@ -1091,7 +1157,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         g_hLblLatency = CreateLabel(L"SRT Latency (ms):");
         g_hEditLatency = CreateWindowExW(
-            0, L"EDIT", L"80", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER | WS_TABSTOP,
+            0, L"EDIT", L"150", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER | WS_TABSTOP,
             0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_LATENCY)), nullptr, nullptr);
 
         g_hLblSrtPort = CreateLabel(L"SRT Stream Port:");
@@ -1128,14 +1194,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             L"Fills IP & port and automatically clicks OK in vMix to mount the camera immediately.");
 
         // 卡片 3: OBS Studio Integration
-        g_hGrpObs = CreateLabel(L"OBS Studio  —  Native Low-Latency Source Plugin");
+        g_hGrpObs = CreateLabel(L"OBS Studio  —  Native Multi-Cam Source Plugin");
 
         g_hBtnInstallObs = CreateWindowW(
             L"BUTTON", L"Install OBS Plugin",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP, 0, 0, 10, 10, hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_INSTALL_OBS)), nullptr, nullptr);
         g_hLblObsStatus = CreateLabel(
-            L"Installs 'Lumen Node Camera' source plugin into OBS Studio.\nRestart OBS after installing to auto-discover cameras.");
+            L"Installs the plugin DLL once (supports unlimited phones).\nIn OBS: click [+] -> pick 'Lumen Node Camera' on the LEFT list -> Create New for each phone.");
 
         // 底部状态栏
         g_hLblStatus = CreateLabel(L"Listening for Lumen Node on UDP 19800...");
@@ -1162,7 +1228,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
         mmi->ptMinTrackSize.x = ScaleDpi(580);
-        mmi->ptMinTrackSize.y = ScaleDpi(600);
+        mmi->ptMinTrackSize.y = ScaleDpi(610);
         return 0;
     }
 
@@ -1386,10 +1452,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         else if (id == IDC_BTN_INSTALL_OBS) {
             std::wstring err;
             if (InstallObsPlugin(err)) {
-                SetWindowTextW(g_hLblObsStatus, L"Plugin installed successfully!\nPlease restart OBS Studio and add 'Lumen Node Camera'.");
+                SetWindowTextW(g_hLblObsStatus, L"Plugin DLL installed once! Restart OBS -> click [+]\nPick 'Lumen Node Camera' on the LEFT list -> Create New for each phone.");
                 SetWindowTextW(g_hBtnInstallObs, L"OBS Plugin Installed");
                 InvalidateRect(g_hBtnInstallObs, nullptr, FALSE);
-                MessageBoxW(hwnd, L"OBS plugin installed successfully.\n\nPlease completely close and restart OBS Studio, then add the 'Lumen Node Camera' source.", L"Lumen Node Helper", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(hwnd, L"OBS plugin DLL installed successfully (one-time setup).\n\nTo add multiple phones in OBS:\n1. Restart OBS Studio\n2. Click [+] under Sources\n3. Click 'Lumen Node Camera' on the LEFT sidebar (not 'Recently Created')\n4. Choose 'Create New' for each phone.", L"Lumen Node Helper", MB_OK | MB_ICONINFORMATION);
             }
             else {
                 SetWindowTextW(g_hLblObsStatus, err.c_str());
@@ -1438,7 +1504,7 @@ int main() {
     RegisterClassExW(&wc);
 
     int initW = ScaleDpi(620);
-    int initH = ScaleDpi(615);
+    int initH = ScaleDpi(625);
 
     g_hMainWnd = CreateWindowExW(
         WS_EX_TOPMOST, L"LumenVmixBridgeGuiClass",

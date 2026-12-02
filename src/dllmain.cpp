@@ -199,6 +199,7 @@ enum StreamMode {
 };
 
 struct LumenSourceContext {
+    uint32_t instance_id = 0;
     obs_source_t* self = nullptr;
     obs_source_t* ffmpeg_child = nullptr;
     int mode = MODE_SRT_CALLER;
@@ -206,6 +207,8 @@ struct LumenSourceContext {
     int http_port = 8080;
     int latency_ms = 150;
     std::string selected_dev = "auto";
+    std::string bound_device_id;
+    std::string bound_device_name;
     std::string phone_ip;
     std::string current_uri;
     bool is_active = false;
@@ -217,6 +220,7 @@ struct LumenSourceContext {
     bool logged_first_audio = false;
 };
 
+static std::atomic<uint32_t> g_next_instance_id{ 1 };
 static std::mutex g_ctx_registry_mutex;
 static std::vector<LumenSourceContext*> g_active_contexts;
 
@@ -547,10 +551,13 @@ static bool LoadObsFunctions() {
 }
 
 // ============================================================================
-// 3. 局域网广播包参数解析 + HTTP 8080 扫描兜底 + Tally 灯光同步
+// 3. 局域网广播包参数解析 + HTTP 8080 扫描兜底 + 多机位身份识别与去重分配
 // ============================================================================
 struct DiscoveredNodeInfo {
     std::string ip;
+    std::string device_id;
+    std::string device_name;
+    std::string platform;
     int mode = 1; // 1 = MODE_SRT_CALLER
     int srt_port = 10000;
     int rtsp_port = 8554;
@@ -565,36 +572,140 @@ static std::atomic<bool> g_beacon_listener_running{ false };
 
 static int ExtractJsonInt(const char* json, const char* key, int default_val) {
     if (!json || !key) return default_val;
-    std::string pattern = std::string("\"") + key + "\":";
+    std::string pattern = std::string("\"") + key + "\"";
     const char* pos = strstr(json, pattern.c_str());
     if (!pos) return default_val;
     pos += pattern.size();
+    while (*pos == ' ' || *pos == '\t') ++pos;
+    if (*pos != ':') return default_val;
+    ++pos;
     while (*pos == ' ' || *pos == '\t') ++pos;
     int val = atoi(pos);
     return (val > 0) ? val : default_val;
 }
 
+static std::string ExtractJsonString(const char* json, const char* key) {
+    if (!json || !key) return "";
+    std::string pattern = std::string("\"") + key + "\"";
+    const char* pos = strstr(json, pattern.c_str());
+    if (!pos) return "";
+    pos += pattern.size();
+    while (*pos == ' ' || *pos == '\t') ++pos;
+    if (*pos != ':') return "";
+    ++pos;
+    while (*pos == ' ' || *pos == '\t') ++pos;
+    if (*pos != '"') return "";
+    ++pos;
+
+    std::string out;
+    while (*pos && *pos != '"') {
+        if (*pos == '\\' && *(pos + 1) != '\0') {
+            ++pos;
+        }
+        out.push_back(*pos);
+        ++pos;
+    }
+    return out;
+}
+
+static std::string GetNodeIdentityKey(const DiscoveredNodeInfo& node) {
+    if (!node.device_id.empty()) {
+        return "uuid:" + node.device_id;
+    }
+    return "ip:" + node.ip;
+}
+
+static std::string FormatNodeDisplayLabel(const DiscoveredNodeInfo& node) {
+    std::string prefix;
+    if (!node.platform.empty() && !node.device_name.empty()) {
+        prefix = "[" + node.platform + "] " + node.device_name;
+    }
+    else if (!node.device_name.empty()) {
+        prefix = node.device_name;
+    }
+    else if (!node.platform.empty()) {
+        prefix = "[" + node.platform + "] Lumen Node";
+    }
+    else {
+        prefix = "Lumen Node";
+    }
+
+    char label[256] = { 0 };
+    if (!node.device_id.empty()) {
+        std::string short_id = (node.device_id.size() > 6)
+            ? node.device_id.substr(node.device_id.size() - 6)
+            : node.device_id;
+        snprintf(label, sizeof(label), "%s - %s:%d (#%s)",
+            prefix.c_str(), node.ip.c_str(), node.srt_port, short_id.c_str());
+    }
+    else {
+        snprintf(label, sizeof(label), "%s - %s:%d",
+            prefix.c_str(), node.ip.c_str(), node.srt_port);
+    }
+    return std::string(label);
+}
+
 static void RegisterDiscoveredNode(const DiscoveredNodeInfo& info) {
     if (info.ip.empty() || info.ip == "0.0.0.0" || info.ip.find("127.") == 0) return;
     std::lock_guard<std::mutex> lk(g_devices_mutex);
+
     for (auto& existing : g_discovered_nodes) {
-        if (existing.ip == info.ip) {
-            existing = info;
+        bool same_uuid = (!info.device_id.empty() && !existing.device_id.empty() && existing.device_id == info.device_id);
+        bool same_ip = (existing.ip == info.ip);
+        if (same_uuid || same_ip) {
+            existing.ip = info.ip;
+            if (!info.device_id.empty()) existing.device_id = info.device_id;
+            if (!info.device_name.empty()) existing.device_name = info.device_name;
+            if (!info.platform.empty()) existing.platform = info.platform;
+            if (info.srt_port > 0) existing.srt_port = info.srt_port;
+            if (info.rtsp_port > 0) existing.rtsp_port = info.rtsp_port;
+            if (info.http_port > 0) existing.http_port = info.http_port;
+            if (info.latency_ms >= 20) existing.latency_ms = info.latency_ms;
+            existing.mode = info.mode;
             return;
         }
     }
-    g_discovered_nodes.insert(g_discovered_nodes.begin(), info);
+
+    // 尾部追加以保持多机位顺序稳定，防止新设备上电后打乱已有来源的索引
+    g_discovered_nodes.push_back(info);
     if (p_blog) {
         p_blog(LOG_INFO,
-            "[obs-lumen-source] Discovered Lumen Node via LAN: ip=%s, srt_port=%d, http_port=%d, latency=%dms",
-            info.ip.c_str(), info.srt_port, info.http_port, info.latency_ms);
+            "[obs-lumen-source] Discovered Lumen Node: %s (key=%s, latency=%dms)",
+            FormatNodeDisplayLabel(info).c_str(),
+            GetNodeIdentityKey(info).c_str(),
+            info.latency_ms);
     }
 }
 
-static bool GetDiscoveredNodeByIp(const std::string& ip, DiscoveredNodeInfo& out_info) {
+static bool FindDiscoveredNodeByKey(const std::string& key, DiscoveredNodeInfo& out_info) {
+    if (key.empty() || key == "auto" || key == "manual") return false;
     std::lock_guard<std::mutex> lk(g_devices_mutex);
+
+    if (key.rfind("uuid:", 0) == 0) {
+        std::string target_id = key.substr(5);
+        for (const auto& node : g_discovered_nodes) {
+            if (!node.device_id.empty() && node.device_id == target_id) {
+                out_info = node;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (key.rfind("ip:", 0) == 0) {
+        std::string target_ip = key.substr(3);
+        for (const auto& node : g_discovered_nodes) {
+            if (node.ip == target_ip) {
+                out_info = node;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 兼容旧版 OBS 场景保存的裸 IP 或裸 UUID
     for (const auto& node : g_discovered_nodes) {
-        if (node.ip == ip) {
+        if ((!node.device_id.empty() && node.device_id == key) || node.ip == key) {
             out_info = node;
             return true;
         }
@@ -602,11 +713,69 @@ static bool GetDiscoveredNodeByIp(const std::string& ip, DiscoveredNodeInfo& out
     return false;
 }
 
-static bool GetFirstDiscoveredNode(DiscoveredNodeInfo& out_info) {
+static bool GetUnassignedNodeForContext(const LumenSourceContext* requester, DiscoveredNodeInfo& out_info) {
+    // 严格遵守锁顺序：先锁 g_ctx_registry_mutex 快照已占用设备，释放后再锁 g_devices_mutex，杜绝死锁
+    std::vector<std::string> used_ips;
+    std::vector<std::string> used_ids;
+    std::string my_bound_id;
+    std::string my_ip;
+    {
+        std::lock_guard<std::mutex> lk(g_ctx_registry_mutex);
+        if (requester) {
+            my_bound_id = requester->bound_device_id;
+            my_ip = requester->phone_ip;
+        }
+        for (const LumenSourceContext* other : g_active_contexts) {
+            if (!other || other == requester) continue;
+            if (!other->phone_ip.empty()) {
+                used_ips.push_back(other->phone_ip);
+            }
+            if (!other->bound_device_id.empty()) {
+                used_ids.push_back(other->bound_device_id);
+            }
+        }
+    }
+
+    auto is_taken_by_other = [&](const DiscoveredNodeInfo& node) -> bool {
+        if (!node.device_id.empty()) {
+            for (const auto& uid : used_ids) {
+                if (uid == node.device_id) return true;
+            }
+        }
+        for (const auto& uip : used_ips) {
+            if (uip == node.ip) return true;
+        }
+        return false;
+    };
+
     std::lock_guard<std::mutex> lk(g_devices_mutex);
-    if (g_discovered_nodes.empty()) return false;
-    out_info = g_discovered_nodes.front();
-    return true;
+
+    // 1. 优先保持当前来源已绑定的同一台手机（即使 DHCP 更换了 IP 也可凭 device_id 稳定跟随）
+    if (!my_bound_id.empty()) {
+        for (const auto& node : g_discovered_nodes) {
+            if (node.device_id == my_bound_id && !is_taken_by_other(node)) {
+                out_info = node;
+                return true;
+            }
+        }
+    }
+    if (!my_ip.empty()) {
+        for (const auto& node : g_discovered_nodes) {
+            if (node.ip == my_ip && !is_taken_by_other(node)) {
+                out_info = node;
+                return true;
+            }
+        }
+    }
+
+    // 2. 分配第一台尚未被其他 OBS 来源占用的空闲相机
+    for (const auto& node : g_discovered_nodes) {
+        if (!is_taken_by_other(node)) {
+            out_info = node;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void StartUdpBeaconListener() {
@@ -644,7 +813,7 @@ static void StartUdpBeaconListener() {
         mreq.imr_interface.s_addr = INADDR_ANY;
         setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
 
-        char buf[512];
+        char buf[1024];
         while (g_beacon_listener_running.load()) {
             sockaddr_in sender_addr{};
             int sender_len = sizeof(sender_addr);
@@ -658,6 +827,9 @@ static void StartUdpBeaconListener() {
 
                     DiscoveredNodeInfo info;
                     info.ip = ip_str;
+                    info.device_id = ExtractJsonString(buf, "device_id");
+                    info.device_name = ExtractJsonString(buf, "device_name");
+                    info.platform = ExtractJsonString(buf, "platform");
                     info.mode = ExtractJsonInt(buf, "mode", 1);
                     info.srt_port = ExtractJsonInt(buf, "srt_port", 10000);
                     info.rtsp_port = ExtractJsonInt(buf, "rtsp_port", 8554);
@@ -672,7 +844,7 @@ static void StartUdpBeaconListener() {
         }).detach();
 }
 
-static bool ProbeLumenNodeHttp(const std::string& ip) {
+static bool ProbeLumenNodeHttp(const std::string& ip, DiscoveredNodeInfo& out_info) {
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET) return false;
 
@@ -695,16 +867,28 @@ static bool ProbeLumenNodeHttp(const std::string& ip) {
     if (select(0, nullptr, &write_fds, nullptr, &tv) > 0) {
         u_long blocking = 0;
         ioctlsocket(sock, FIONBIO, &blocking);
-        DWORD timeout_ms = 150;
+        DWORD timeout_ms = 200;
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
 
         const char* req = "GET /api/state HTTP/1.1\r\nHost: lumen\r\nConnection: close\r\n\r\n";
         send(sock, req, static_cast<int>(strlen(req)), 0);
 
-        char buf[512] = { 0 };
-        int n = recv(sock, buf, sizeof(buf) - 1, 0);
-        if (n > 0 && (strstr(buf, "\"is_live\"") != nullptr || strstr(buf, "\"tally\"") != nullptr)) {
+        std::string resp;
+        resp.reserve(2048);
+        char buf[1024];
+        while (resp.size() < 4096) {
+            int n = recv(sock, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            resp.append(buf, static_cast<size_t>(n));
+        }
+
+        if (resp.find("\"is_live\"") != std::string::npos || resp.find("\"tally\"") != std::string::npos) {
+            out_info = DiscoveredNodeInfo{};
+            out_info.ip = ip;
+            out_info.device_id = ExtractJsonString(resp.c_str(), "device_id");
+            out_info.device_name = ExtractJsonString(resp.c_str(), "device_name");
+            out_info.platform = ExtractJsonString(resp.c_str(), "platform");
             found = true;
         }
     }
@@ -747,9 +931,8 @@ static void ScanLanForLumenNodesAsync() {
                 for (int i = batch * 64 + 1; i <= (batch + 1) * 64 && i < 255; ++i) {
                     std::string target_ip = prefix + std::to_string(i);
                     workers.emplace_back([target_ip]() {
-                        if (ProbeLumenNodeHttp(target_ip)) {
-                            DiscoveredNodeInfo info;
-                            info.ip = target_ip;
+                        DiscoveredNodeInfo info;
+                        if (ProbeLumenNodeHttp(target_ip, info)) {
                             RegisterDiscoveredNode(info);
                         }
                         });
@@ -798,7 +981,7 @@ static void SendTallyToPhoneAsync(const std::string& ip, int http_port, const st
 }
 
 // ============================================================================
-// 4. OBS Source 生命周期：广播参数自动回填 + 自动开启扬声器监听 + 零延迟音视频直通
+// 4. OBS Source 生命周期：多机位独立绑定 + 自动分配空闲机位 + 零延迟音视频直通
 // ============================================================================
 static const char* lumen_source_get_name(void* type_data) {
     (void)type_data;
@@ -813,6 +996,24 @@ static void AutoFillSettingsFromNode(obs_data_t* settings, const DiscoveredNodeI
     p_obs_data_set_int(settings, "srt_port", stream_port);
     p_obs_data_set_int(settings, "http_port", node.http_port);
     p_obs_data_set_int(settings, "latency_ms", node.latency_ms);
+    if (!node.device_id.empty()) {
+        p_obs_data_set_string(settings, "_bound_device_id", node.device_id.c_str());
+    }
+    if (!node.device_name.empty()) {
+        p_obs_data_set_string(settings, "_bound_device_name", node.device_name.c_str());
+    }
+}
+
+static void BindContextToNode(LumenSourceContext* ctx, const DiscoveredNodeInfo& node) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(g_ctx_registry_mutex);
+    ctx->phone_ip = node.ip;
+    ctx->bound_device_id = node.device_id;
+    ctx->bound_device_name = node.device_name;
+    ctx->mode = node.mode;
+    ctx->srt_port = (node.mode == MODE_RTSP_PULL) ? node.rtsp_port : node.srt_port;
+    ctx->http_port = node.http_port;
+    ctx->latency_ms = node.latency_ms;
 }
 
 static void RebuildInternalMediaSource(LumenSourceContext* ctx) {
@@ -850,7 +1051,10 @@ static void RebuildInternalMediaSource(LumenSourceContext* ctx) {
     ctx->next_obs_audio_ts_ns = 0;
 
     if (p_blog) {
-        p_blog(LOG_INFO, "[obs-lumen-source] Connecting internal stream to: %s", url_buf);
+        p_blog(LOG_INFO, "[obs-lumen-source] [Cam#%u %s] Connecting internal stream to: %s",
+            ctx->instance_id,
+            ctx->bound_device_name.empty() ? "Auto" : ctx->bound_device_name.c_str(),
+            url_buf);
     }
 
     obs_data_t* settings = p_obs_data_create();
@@ -875,15 +1079,21 @@ static void RebuildInternalMediaSource(LumenSourceContext* ctx) {
         "probesize=262144 analyzeduration=100000 fpsprobesize=0 max_delay=0");
 
     if (!ctx->ffmpeg_child) {
-        ctx->ffmpeg_child = p_obs_source_create_private("ffmpeg_source", "Lumen_Internal_FFmpeg", settings);
-        if (ctx->ffmpeg_child) {
+        char child_name[64] = { 0 };
+        snprintf(child_name, sizeof(child_name), "Lumen_Internal_FFmpeg_%u", ctx->instance_id);
+        obs_source_t* created_child = p_obs_source_create_private("ffmpeg_source", child_name, settings);
+        if (created_child) {
+            {
+                std::lock_guard<std::mutex> lk(g_ctx_registry_mutex);
+                ctx->ffmpeg_child = created_child;
+            }
             if (p_obs_source_set_async_unbuffered) {
-                p_obs_source_set_async_unbuffered(ctx->ffmpeg_child, true);
+                p_obs_source_set_async_unbuffered(created_child, true);
             }
             if (ctx->self) {
-                p_obs_source_add_active_child(ctx->self, ctx->ffmpeg_child);
-                if (ctx->is_showing) p_obs_source_inc_showing(ctx->ffmpeg_child);
-                if (ctx->is_active) p_obs_source_inc_active(ctx->ffmpeg_child);
+                p_obs_source_add_active_child(ctx->self, created_child);
+                if (ctx->is_showing) p_obs_source_inc_showing(created_child);
+                if (ctx->is_active) p_obs_source_inc_active(created_child);
             }
         }
     }
@@ -897,7 +1107,6 @@ static void RebuildInternalMediaSource(LumenSourceContext* ctx) {
     p_obs_data_release(settings);
 }
 
-
 static void lumen_source_update(void* data, obs_data_t* settings) {
     auto* ctx = static_cast<LumenSourceContext*>(data);
     if (!ctx || !settings) return;
@@ -908,39 +1117,67 @@ static void lumen_source_update(void* data, obs_data_t* settings) {
 
     const char* selected_dev = p_obs_data_get_string(settings, "discovered_ip");
     const char* last_applied = p_obs_data_get_string(settings, "_last_applied_dev");
+    const char* saved_bound_id = p_obs_data_get_string(settings, "_bound_device_id");
+    const char* saved_bound_name = p_obs_data_get_string(settings, "_bound_device_name");
     ctx->selected_dev = (selected_dev && strlen(selected_dev) > 0) ? selected_dev : "auto";
 
+    if (saved_bound_id && strlen(saved_bound_id) > 0 && ctx->bound_device_id.empty()) {
+        std::lock_guard<std::mutex> lk(g_ctx_registry_mutex);
+        ctx->bound_device_id = saved_bound_id;
+        if (saved_bound_name && strlen(saved_bound_name) > 0) {
+            ctx->bound_device_name = saved_bound_name;
+        }
+    }
+
     if (ctx->selected_dev != "auto" && ctx->selected_dev != "manual") {
-        if (!last_applied || ctx->selected_dev != last_applied) {
-            DiscoveredNodeInfo node;
-            if (GetDiscoveredNodeByIp(ctx->selected_dev, node)) {
+        DiscoveredNodeInfo node;
+        if (FindDiscoveredNodeByKey(ctx->selected_dev, node)) {
+            bool dev_changed = (!last_applied || ctx->selected_dev != last_applied);
+            bool ip_drifted = (ctx->selected_dev.rfind("uuid:", 0) == 0 && ctx->phone_ip != node.ip);
+            if (dev_changed || ip_drifted) {
                 AutoFillSettingsFromNode(settings, node);
                 p_obs_data_set_string(settings, "_last_applied_dev", ctx->selected_dev.c_str());
             }
+            BindContextToNode(ctx, node);
         }
     }
     else if (ctx->selected_dev == "auto") {
         const char* cur_ip = p_obs_data_get_string(settings, "manual_ip");
         if (!cur_ip || strlen(cur_ip) == 0) {
-            DiscoveredNodeInfo first_node;
-            if (GetFirstDiscoveredNode(first_node)) {
-                AutoFillSettingsFromNode(settings, first_node);
-                p_obs_data_set_string(settings, "_last_applied_dev", first_node.ip.c_str());
+            DiscoveredNodeInfo free_node;
+            if (GetUnassignedNodeForContext(ctx, free_node)) {
+                std::string node_key = GetNodeIdentityKey(free_node);
+                AutoFillSettingsFromNode(settings, free_node);
+                p_obs_data_set_string(settings, "discovered_ip", node_key.c_str());
+                p_obs_data_set_string(settings, "_last_applied_dev", node_key.c_str());
+                ctx->selected_dev = node_key;
+                BindContextToNode(ctx, free_node);
             }
         }
     }
 
-    ctx->mode = static_cast<int>(p_obs_data_get_int(settings, "stream_mode"));
-    ctx->srt_port = static_cast<int>(p_obs_data_get_int(settings, "srt_port"));
-    ctx->http_port = static_cast<int>(p_obs_data_get_int(settings, "http_port"));
-    ctx->latency_ms = static_cast<int>(p_obs_data_get_int(settings, "latency_ms"));
-    if (ctx->srt_port <= 0) ctx->srt_port = 10000;
-    if (ctx->http_port <= 0) ctx->http_port = 8080;
-    if (ctx->latency_ms < 15) ctx->latency_ms = 150;
+    int next_mode = static_cast<int>(p_obs_data_get_int(settings, "stream_mode"));
+    int next_srt_port = static_cast<int>(p_obs_data_get_int(settings, "srt_port"));
+    int next_http_port = static_cast<int>(p_obs_data_get_int(settings, "http_port"));
+    int next_latency = static_cast<int>(p_obs_data_get_int(settings, "latency_ms"));
+    if (next_srt_port <= 0) next_srt_port = 10000;
+    if (next_http_port <= 0) next_http_port = 8080;
+    if (next_latency < 15) next_latency = 150;
 
     const char* manual_ip = p_obs_data_get_string(settings, "manual_ip");
-    if (manual_ip && strlen(manual_ip) > 0) {
-        ctx->phone_ip = manual_ip;
+    {
+        std::lock_guard<std::mutex> lk(g_ctx_registry_mutex);
+        ctx->mode = next_mode;
+        ctx->srt_port = next_srt_port;
+        ctx->http_port = next_http_port;
+        ctx->latency_ms = next_latency;
+        if (manual_ip && strlen(manual_ip) > 0) {
+            ctx->phone_ip = manual_ip;
+        }
+        if (ctx->selected_dev == "manual") {
+            ctx->bound_device_id.clear();
+            ctx->bound_device_name.clear();
+        }
     }
 
     RebuildInternalMediaSource(ctx);
@@ -948,6 +1185,7 @@ static void lumen_source_update(void* data, obs_data_t* settings) {
 
 static void* lumen_source_create(obs_data_t* settings, obs_source_t* source) {
     auto* ctx = new LumenSourceContext();
+    ctx->instance_id = g_next_instance_id.fetch_add(1);
     ctx->self = source;
     RegisterLumenContext(ctx);
     if (source) {
@@ -1024,21 +1262,41 @@ static void lumen_source_video_tick(void* data, float seconds) {
 
     ctx->was_stream_ready = false;
 
-    if (ctx->selected_dev == "auto") {
-        DiscoveredNodeInfo first_node;
-        if (GetFirstDiscoveredNode(first_node)) {
-            if (ctx->phone_ip != first_node.ip || ctx->srt_port != first_node.srt_port) {
-                ctx->phone_ip = first_node.ip;
-                ctx->mode = first_node.mode;
-                ctx->srt_port = first_node.srt_port;
-                ctx->http_port = first_node.http_port;
-                ctx->latency_ms = first_node.latency_ms;
+    // 1. 已按 UUID 绑定的来源若遇到手机 DHCP 漂移换了 IP，自动追踪新 IP 重连
+    if (ctx->selected_dev.rfind("uuid:", 0) == 0) {
+        DiscoveredNodeInfo matched;
+        if (FindDiscoveredNodeByKey(ctx->selected_dev, matched)) {
+            if (ctx->phone_ip != matched.ip || ctx->srt_port != matched.srt_port) {
+                BindContextToNode(ctx, matched);
+                if (p_obs_source_get_settings && ctx->self) {
+                    obs_data_t* settings = p_obs_source_get_settings(ctx->self);
+                    if (settings) {
+                        AutoFillSettingsFromNode(settings, matched);
+                        p_obs_data_release(settings);
+                    }
+                }
+                RebuildInternalMediaSource(ctx);
+                SendTallyToPhoneAsync(ctx->phone_ip, ctx->http_port,
+                    ctx->is_active ? "program" : (ctx->is_showing ? "preview" : "off"));
+                return;
+            }
+        }
+    }
+    // 2. [Auto] 模式自动认领一台尚未被其他 OBS 来源占用的空闲手机并自动锁定身份，避免双机位互相抢流
+    else if (ctx->selected_dev == "auto") {
+        DiscoveredNodeInfo free_node;
+        if (GetUnassignedNodeForContext(ctx, free_node)) {
+            if (ctx->phone_ip != free_node.ip || ctx->srt_port != free_node.srt_port) {
+                std::string node_key = GetNodeIdentityKey(free_node);
+                BindContextToNode(ctx, free_node);
+                ctx->selected_dev = node_key;
 
                 if (p_obs_source_get_settings && ctx->self) {
                     obs_data_t* settings = p_obs_source_get_settings(ctx->self);
                     if (settings) {
-                        AutoFillSettingsFromNode(settings, first_node);
-                        p_obs_data_set_string(settings, "_last_applied_dev", first_node.ip.c_str());
+                        AutoFillSettingsFromNode(settings, free_node);
+                        p_obs_data_set_string(settings, "discovered_ip", node_key.c_str());
+                        p_obs_data_set_string(settings, "_last_applied_dev", node_key.c_str());
                         p_obs_data_release(settings);
                     }
                 }
@@ -1115,14 +1373,8 @@ static void lumen_source_get_defaults(obs_data_t* settings) {
     p_obs_data_set_default_int(settings, "srt_port", 10000);
     p_obs_data_set_default_int(settings, "http_port", 8080);
     p_obs_data_set_default_int(settings, "latency_ms", 150);
-
-    DiscoveredNodeInfo first_node;
-    if (GetFirstDiscoveredNode(first_node)) {
-        p_obs_data_set_default_string(settings, "manual_ip", first_node.ip.c_str());
-    }
-    else {
-        p_obs_data_set_default_string(settings, "manual_ip", "");
-    }
+    // 保持 manual_ip 默认为空，由 lumen_source_create/update 为每个新来源自动分配一台尚未占用的空闲手机
+    p_obs_data_set_default_string(settings, "manual_ip", "");
 }
 
 static bool OnDiscoveredDeviceModified(obs_properties_t* props, obs_property_t* property, obs_data_t* settings) {
@@ -1139,11 +1391,11 @@ static bool OnDiscoveredDeviceModified(obs_properties_t* props, obs_property_t* 
     }
 
     if (strcmp(selected_dev, "auto") == 0) {
-        DiscoveredNodeInfo first_node;
-        if (GetFirstDiscoveredNode(first_node)) {
+        DiscoveredNodeInfo free_node;
+        if (GetUnassignedNodeForContext(nullptr, free_node)) {
             const char* cur_ip = p_obs_data_get_string(settings, "manual_ip");
             if (!cur_ip || strlen(cur_ip) == 0) {
-                AutoFillSettingsFromNode(settings, first_node);
+                AutoFillSettingsFromNode(settings, free_node);
                 p_obs_data_set_string(settings, "_last_applied_dev", "auto");
                 return true;
             }
@@ -1153,7 +1405,7 @@ static bool OnDiscoveredDeviceModified(obs_properties_t* props, obs_property_t* 
 
     if (!last_applied || strcmp(selected_dev, last_applied) != 0) {
         DiscoveredNodeInfo node;
-        if (GetDiscoveredNodeByIp(selected_dev, node)) {
+        if (FindDiscoveredNodeByKey(selected_dev, node)) {
             AutoFillSettingsFromNode(settings, node);
             p_obs_data_set_string(settings, "_last_applied_dev", selected_dev);
             return true;
@@ -1169,14 +1421,18 @@ static bool OnScanButtonClicked(obs_properties_t* props, obs_property_t* propert
 
     auto* ctx = static_cast<LumenSourceContext*>(data);
     if (ctx && ctx->self && p_obs_source_get_settings) {
-        DiscoveredNodeInfo first_node;
-        if (GetFirstDiscoveredNode(first_node)) {
-            obs_data_t* settings = p_obs_source_get_settings(ctx->self);
-            if (settings) {
-                AutoFillSettingsFromNode(settings, first_node);
-                p_obs_data_release(settings);
-                lumen_source_update(ctx, settings);
-                return true;
+        if (ctx->selected_dev == "auto" && ctx->phone_ip.empty()) {
+            DiscoveredNodeInfo free_node;
+            if (GetUnassignedNodeForContext(ctx, free_node)) {
+                obs_data_t* settings = p_obs_source_get_settings(ctx->self);
+                if (settings) {
+                    std::string node_key = GetNodeIdentityKey(free_node);
+                    AutoFillSettingsFromNode(settings, free_node);
+                    p_obs_data_set_string(settings, "discovered_ip", node_key.c_str());
+                    p_obs_data_set_string(settings, "_last_applied_dev", node_key.c_str());
+                    lumen_source_update(ctx, settings);
+                    p_obs_data_release(settings);
+                }
             }
         }
     }
@@ -1211,10 +1467,10 @@ static bool OnOpenWebHudButtonClicked(obs_properties_t* props, obs_property_t* p
         }
     }
     if (target_ip.empty()) {
-        DiscoveredNodeInfo first_node;
-        if (GetFirstDiscoveredNode(first_node)) {
-            target_ip = first_node.ip;
-            http_port = first_node.http_port;
+        DiscoveredNodeInfo free_node;
+        if (GetUnassignedNodeForContext(ctx, free_node)) {
+            target_ip = free_node.ip;
+            http_port = free_node.http_port;
         }
     }
     if (!target_ip.empty() && target_ip != "0.0.0.0") {
@@ -1226,29 +1482,48 @@ static bool OnOpenWebHudButtonClicked(obs_properties_t* props, obs_property_t* p
 }
 
 static obs_properties_t* lumen_source_get_properties(void* data) {
-    (void)data;
+    auto* ctx = static_cast<LumenSourceContext*>(data);
     obs_properties_t* props = p_obs_properties_create();
 
     obs_property_t* dev_list = p_obs_properties_add_list(
-        props, "discovered_ip", "Discovered Camera (Auto-Fill)", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+        props, "discovered_ip", "Discovered Camera (Multi-Cam Binding)", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 
-    p_obs_property_list_add_string(dev_list, "[Auto] Auto-Discover & Auto-Fill First Camera", "auto");
+    p_obs_property_list_add_string(dev_list, "[Auto] Auto-Assign Next Free Camera", "auto");
+
+    std::string current_selected_key = ctx ? ctx->selected_dev : "";
+    bool current_key_present = (current_selected_key.empty() ||
+        current_selected_key == "auto" ||
+        current_selected_key == "manual");
 
     {
         std::lock_guard<std::mutex> lk(g_devices_mutex);
         for (const auto& node : g_discovered_nodes) {
-            char label[128];
-            snprintf(label, sizeof(label), "Lumen Node (%s : %d)", node.ip.c_str(), node.srt_port);
-            p_obs_property_list_add_string(dev_list, label, node.ip.c_str());
+            std::string key = GetNodeIdentityKey(node);
+            std::string label = FormatNodeDisplayLabel(node);
+            p_obs_property_list_add_string(dev_list, label.c_str(), key.c_str());
+            if (key == current_selected_key) {
+                current_key_present = true;
+            }
         }
     }
+
+    // 若已绑定的相机暂时离线，仍保留其下拉条目以免 OBS 重置用户配置
+    if (!current_key_present && ctx) {
+        char offline_label[256] = { 0 };
+        snprintf(offline_label, sizeof(offline_label), "[Offline] %s - %s:%d",
+            ctx->bound_device_name.empty() ? "Saved Camera" : ctx->bound_device_name.c_str(),
+            ctx->phone_ip.empty() ? "0.0.0.0" : ctx->phone_ip.c_str(),
+            ctx->srt_port);
+        p_obs_property_list_add_string(dev_list, offline_label, current_selected_key.c_str());
+    }
+
     p_obs_property_list_add_string(dev_list, "[Manual] Lock Custom IP / Port Settings", "manual");
 
     if (p_obs_property_set_modified_callback) {
         p_obs_property_set_modified_callback(dev_list, OnDiscoveredDeviceModified);
     }
 
-    p_obs_properties_add_button(props, "scan_btn", "Scan LAN & Auto-Fill Parameters", OnScanButtonClicked);
+    p_obs_properties_add_button(props, "scan_btn", "Scan LAN & Refresh Camera List", OnScanButtonClicked);
     p_obs_properties_add_button(props, "open_hud_btn", "Open Web Director's HUD (Browser)", OnOpenWebHudButtonClicked);
 
     obs_property_t* mode_list = p_obs_properties_add_list(
@@ -1288,7 +1563,7 @@ extern "C" __declspec(dllexport) const char* obs_module_name(void) {
 }
 
 extern "C" __declspec(dllexport) const char* obs_module_description(void) {
-    return "Lumen Node Camera Source for OBS (Low-Latency SRT)";
+    return "Lumen Node Camera Source for OBS (Low-Latency Multi-Cam SRT)";
 }
 
 extern "C" __declspec(dllexport) bool obs_module_load(void) {
@@ -1304,7 +1579,7 @@ extern "C" __declspec(dllexport) bool obs_module_load(void) {
     g_lumen_source_info.id = "lumen_node_source";
     g_lumen_source_info.type = OBS_SOURCE_TYPE_INPUT;
     g_lumen_source_info.output_flags =
-        OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE;
+        OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW;
     g_lumen_source_info.get_name = lumen_source_get_name;
     g_lumen_source_info.create = lumen_source_create;
     g_lumen_source_info.destroy = lumen_source_destroy;
